@@ -33,6 +33,7 @@ import errno
 from cachetools import TTLCache
 from fuse import FUSE, FuseOSError, Operations, LoggingMixIn
 from pyicloud import PyiCloudService
+from pyicloud.services.drive import DriveNode
 
 # pyicloud DriveNode caching architecture:
 # Layer 1: dh.data["items"] — raw API response. get_children() only fetches
@@ -57,6 +58,7 @@ class ICloudDrive(Operations):
         self.dir_cache  = TTLCache(maxsize=256, ttl=dir_cache_ttl)
         self.stat_cache = TTLCache(maxsize=1024, ttl=stat_cache_ttl)
         self.neg_cache  = TTLCache(maxsize=256, ttl=neg_cache_ttl)
+        self.pending_writes = TTLCache(maxsize=1024, ttl=120)
         self.uid = os.getuid()
         self.gid = os.getgid()
         self._setup_sighup()
@@ -76,6 +78,74 @@ class ICloudDrive(Operations):
         for cache in (self.dir_cache, self.stat_cache, self.neg_cache):
             cache.pop(path, None)
             cache.pop(parent, None)
+
+    def _item_display_name(self, item_data):
+        name = item_data.get("name")
+        if not name:
+            return None
+        if item_data.get("extension"):
+            return "%s.%s" % (name, item_data["extension"])
+        return name
+
+    def _find_item_dict(self, payload, target_name):
+        if isinstance(payload, dict):
+            if "drivewsid" in payload and "docwsid" in payload:
+                if self._item_display_name(payload) == target_name:
+                    return payload
+            for value in payload.values():
+                found = self._find_item_dict(value, target_name)
+                if found:
+                    return found
+        elif isinstance(payload, list):
+            for value in payload:
+                found = self._find_item_dict(value, target_name)
+                if found:
+                    return found
+        return None
+
+    def _inject_child_item(self, parent, child_item):
+        node = getattr(parent, "root", parent)
+        items = node.data.setdefault("items", [])
+        child_name = self._item_display_name(child_item)
+        replaced = False
+        for idx, item in enumerate(items):
+            if self._item_display_name(item) == child_name:
+                items[idx] = child_item
+                replaced = True
+                break
+        if not replaced:
+            items.append(child_item)
+        node._children = None
+
+    def _upload_file(self, parent, file_in):
+        node = getattr(parent, "root", parent)
+        conn = node.connection
+        zone = node.data.get("zone", "com.apple.CloudDocs")
+
+        document_id, content_url = conn._get_upload_contentws_url(file_object=file_in, zone=zone)
+        request = conn.session.post(content_url, files={file_in.name: file_in})
+        conn._raise_if_error(request)
+        content_response = request.json()["singleFile"]
+        update_response = conn._update_contentws(
+            node.data["docwsid"],
+            content_response,
+            document_id,
+            file_in,
+            zone=zone,
+        )
+
+        uploaded_item = self._find_item_dict(update_response, file_in.name)
+        if uploaded_item:
+            return uploaded_item
+        return {
+            "name": file_in.name,
+            "type": "file",
+            "size": file_in.getbuffer().nbytes,
+            "docwsid": document_id,
+            "drivewsid": document_id,
+            "zone": zone,
+            "etag": "",
+        }
 
     def _node_to_stat(self, dh):
         """Build a stat dict from a DriveNode object."""
@@ -124,8 +194,19 @@ class ICloudDrive(Operations):
         logging.debug("Called for %s, gotten %s" % (path, drive_handle))
 
         try:
+            walk_path = ""
             for element in self._split_path(path)[1:]:
-                drive_handle = drive_handle[element]
+                walk_path = walk_path + "/" + element
+                try:
+                    drive_handle = drive_handle[element]
+                except (KeyError, IndexError):
+                    item_data = self.pending_writes.get(walk_path)
+                    if item_data:
+                        parent = getattr(drive_handle, "root", drive_handle)
+                        if hasattr(parent, "connection"):
+                            return DriveNode(parent.connection, item_data)
+                        return DriveNode(parent, item_data)
+                    raise
             return drive_handle
         except (KeyError, IndexError):
             raise FuseOSError(errno.ENOENT)
@@ -197,8 +278,22 @@ class ICloudDrive(Operations):
             raise FuseOSError(errno.ENOTDIR)
         with io.BytesIO(b'') as file_in:
             file_in.name = tail
-            dh.upload(file_in)
+            uploaded_item = self._upload_file(dh, file_in)
+        self._inject_child_item(dh, uploaded_item)
+        self.pending_writes[path] = uploaded_item
         self._invalidate(path)
+        # Inject a synthetic stat so getattr on the new path is a cache hit
+        # before iCloud propagates the new file into get_children().
+        self.stat_cache[path] = {
+            "st_mode": stat.S_IFREG | 0o644,
+            "st_nlink": 1,
+            "st_size": 0,
+            "st_uid": self.uid,
+            "st_gid": self.gid,
+            "st_atime": 0,
+            "st_ctime": 0,
+            "st_mtime": 0,
+        }
         return 0
 
     def write(self, path, data, offset, fh):
@@ -212,17 +307,49 @@ class ICloudDrive(Operations):
             raise FuseOSError(errno.ENOTDIR)
         with io.BytesIO(data) as file_in:
             file_in.name = tail
-            dh.upload(file_in)
+            uploaded_item = self._upload_file(dh, file_in)
+        self._inject_child_item(dh, uploaded_item)
+        self.pending_writes[path] = uploaded_item
         self._invalidate(path)
+        # Update stat_cache with the actual written size so reads see correct st_size.
+        self.stat_cache[path] = {
+            "st_mode": stat.S_IFREG | 0o644,
+            "st_nlink": 1,
+            "st_size": len(data),
+            "st_uid": self.uid,
+            "st_gid": self.gid,
+            "st_atime": 0,
+            "st_ctime": 0,
+            "st_mtime": 0,
+        }
         return len(data)
 
     def unlink(self, path):
         dh = self._path_to_drive(path)
+        # If the node came from pending_writes its drivewsid/etag may be a
+        # temporary document_id that iCloud won't accept for deletion.
+        # Force a fresh fetch from the parent so we get the real node.
+        if path in self.pending_writes:
+            head, tail = os.path.split(path)
+            parent = self._path_to_drive(head)
+            node = getattr(parent, "root", parent)
+            node.data.pop("items", None)
+            node._children = None
+            try:
+                dh = parent[tail]
+            except (KeyError, IndexError):
+                # File not visible in iCloud yet; remove from pending and bail
+                self.pending_writes.pop(path, None)
+                self._invalidate(path)
+                self.neg_cache[path] = True
+                return
         if dh.type == 'file':
             dh.delete()
         else:
             raise FuseOSError(errno.EACCES)
+        self.pending_writes.pop(path, None)
         self._invalidate(path)
+        self.neg_cache[path] = True
 
     def rmdir(self, path):
         dh = self._path_to_drive(path)
@@ -230,7 +357,11 @@ class ICloudDrive(Operations):
             dh.delete()
         else:
             raise FuseOSError(errno.ENOTDIR)
+        self.pending_writes.pop(path, None)
         self._invalidate(path)
+        # Immediately mark as not-existing so getattr returns ENOENT before
+        # iCloud propagates the deletion.
+        self.neg_cache[path] = True
 
     def read(self, path, size, offset, fh):
         logging.debug("read called for %s with size %i and offset %i" % (path, size, offset))
@@ -244,10 +375,37 @@ class ICloudDrive(Operations):
         head, tail = os.path.split(path)
         dh = self._path_to_drive(head)
         if dh and dh.type == "folder":
-            dh.mkdir(tail)
+            response = dh.mkdir(tail)
         else:
             raise FuseOSError(errno.ENOTDIR)
+        # Inject the new folder returned by the API directly into the parent's
+        # pyicloud node cache so _path_to_drive can traverse into it immediately,
+        # without waiting for iCloud propagation (which can take 5-30 seconds).
+        try:
+            new_folder_data = response.get("folders", [{}])[0]
+            if new_folder_data and "drivewsid" in new_folder_data:
+                # DriveService proxies attribute reads to self.root via __getattr__,
+                # but attribute *writes* do NOT proxy. Access .root directly when
+                # the handle is the root DriveService object.
+                node = getattr(dh, "root", dh)
+                if "items" not in node.data:
+                    node.data["items"] = []
+                node.data["items"].append(new_folder_data)
+                node._children = None  # force rebuild from updated data["items"]
+        except Exception:
+            pass  # best-effort; fall back to normal propagation
         self._invalidate(path)
+        # Also inject a synthetic stat for direct getattr on the new path.
+        self.stat_cache[path] = {
+            "st_mode": stat.S_IFDIR | 0o755,
+            "st_nlink": 2,
+            "st_size": 0,
+            "st_uid": self.uid,
+            "st_gid": self.gid,
+            "st_atime": 0,
+            "st_ctime": 0,
+            "st_mtime": 0,
+        }
 
     def rename(self, old, new):
         logging.debug("rename called for %s -> %s" % (old, new))

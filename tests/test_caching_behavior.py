@@ -231,5 +231,33 @@ class TestNodeToStat(unittest.TestCase):
         self.assertEqual(st["st_mtime"], 0)
 
 
+class TestPendingWriteTraversal(unittest.TestCase):
+
+    def test_path_to_drive_uses_pending_write_when_child_not_listed_yet(self):
+        driver, _ = make_driver()
+
+        parent = MagicMock()
+        parent.connection = MagicMock()
+        parent.__getitem__.side_effect = KeyError("stale children")
+
+        driver.drive = MagicMock()
+        driver.drive.__getitem__.return_value = parent
+
+        driver.pending_writes["/Documents/new.txt"] = {
+            "name": "new.txt",
+            "type": "file",
+            "size": 11,
+            "docwsid": "DOC::1",
+            "drivewsid": "DOC::1",
+            "zone": "com.apple.CloudDocs",
+            "etag": "E1",
+        }
+
+        node = driver._path_to_drive("/Documents/new.txt")
+
+        self.assertEqual(node.name, "new.txt")
+        self.assertEqual(node.type, "file")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
