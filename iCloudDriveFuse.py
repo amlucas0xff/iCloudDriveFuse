@@ -192,10 +192,11 @@ class ICloudDrive(Operations):
         """Creates an empty file"""
         head, tail = os.path.split(path)
         dh = self._path_to_drive(head)
-        if dh.type == 'folder':
-            with io.BytesIO(b'') as file_in:
-                file_in.name = tail
-                dh.upload(file_in)
+        if dh.type != 'folder':
+            raise FuseOSError(errno.ENOTDIR)
+        with io.BytesIO(b'') as file_in:
+            file_in.name = tail
+            dh.upload(file_in)
         self._invalidate(path)
         return 0
 
@@ -203,13 +204,14 @@ class ICloudDrive(Operations):
         """Write data to iCloud Drive."""
         logging.debug("write called for %s with size %i and offset %i" % (path, len(data), offset))
         if offset != 0:
-            raise NotImplemented
+            raise FuseOSError(errno.EOPNOTSUPP)
         head, tail = os.path.split(path)
         dh = self._path_to_drive(head)
-        if dh.type == 'folder':
-            with io.BytesIO(data) as file_in:
-                file_in.name = tail
-                dh.upload(file_in)
+        if dh.type != 'folder':
+            raise FuseOSError(errno.ENOTDIR)
+        with io.BytesIO(data) as file_in:
+            file_in.name = tail
+            dh.upload(file_in)
         self._invalidate(path)
         return len(data)
 
@@ -218,7 +220,7 @@ class ICloudDrive(Operations):
         if dh.type == 'file':
             dh.delete()
         else:
-            raise FuseOSError(errno.EACCESS)
+            raise FuseOSError(errno.EACCES)
         self._invalidate(path)
 
     def rmdir(self, path):
@@ -232,7 +234,7 @@ class ICloudDrive(Operations):
     def read(self, path, size, offset, fh):
         logging.debug("read called for %s with size %i and offset %i" % (path, size, offset))
         dh = self._path_to_drive(path)
-        headers = {"Range": "bytes=%i-%i" % (offset, size)}
+        headers = {"Range": "bytes=%i-%i" % (offset, offset + size - 1)}
         with dh.open(headers=headers, stream=True) as response:
             return response.raw.read()
 
@@ -249,7 +251,7 @@ class ICloudDrive(Operations):
     def rename(self, old, new):
         logging.debug("rename called for %s -> %s" % (old, new))
         dh = self._path_to_drive(old)
-        dh.rename(os.basename(new))
+        dh.rename(os.path.basename(new))
         self._invalidate(old)
         self._invalidate(new)
 
