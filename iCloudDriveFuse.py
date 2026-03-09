@@ -80,6 +80,15 @@ class ICloudDrive(Operations):
             cache.pop(path, None)
             cache.pop(parent, None)
 
+    def _as_node(self, handle):
+        """Unwrap a DriveService to its underlying root DriveNode.
+
+        DriveService.__getattr__ proxies attribute reads to self.root, but
+        __setattr__ does NOT proxy. Any mutation (data.pop, _children = None)
+        must operate on the DriveNode directly, not the service wrapper.
+        """
+        return getattr(handle, "root", handle)
+
     def _item_display_name(self, item_data):
         name = item_data.get("name")
         if not name:
@@ -105,7 +114,7 @@ class ICloudDrive(Operations):
         return None
 
     def _inject_child_item(self, parent, child_item):
-        node = getattr(parent, "root", parent)
+        node = self._as_node(parent)
         # Only inject if items already loaded — do NOT create a partial list from scratch.
         # If "items" is absent, get_children() will fetch fresh from iCloud on next access.
         items = node.data.get("items")
@@ -123,7 +132,7 @@ class ICloudDrive(Operations):
         node._children = None
 
     def _upload_file(self, parent, file_in):
-        node = getattr(parent, "root", parent)
+        node = self._as_node(parent)
         conn = node.connection
         zone = node.data.get("zone", "com.apple.CloudDocs")
 
@@ -213,8 +222,7 @@ class ICloudDrive(Operations):
                     if is_final:
                         item_data = self.pending_writes.get(walk_path)
                         if item_data:
-                            parent = getattr(drive_handle, "root", drive_handle)
-                            conn = getattr(parent, "connection", parent)
+                            conn = getattr(self._as_node(drive_handle), "connection", drive_handle)
                             return DriveNode(conn, item_data)
                     raise
             return drive_handle
@@ -266,10 +274,9 @@ class ICloudDrive(Operations):
 
         dh = self._path_to_drive(path)
         # DriveService proxies attribute reads to self.root via __getattr__,
-        # but attribute writes do NOT proxy. Access .root directly so that
-        # pop("items") and _children reset hit the actual DriveNode, not the
-        # service wrapper (which happens when path == "/").
-        node = getattr(dh, "root", dh)
+        # but attribute writes do NOT proxy. Unwrap to the actual DriveNode so
+        # pop("items") and _children reset take effect (critical for path == "/").
+        node = self._as_node(dh)
         node.data.pop("items", None)
         node._children = None
         children = dh.get_children()
@@ -347,7 +354,7 @@ class ICloudDrive(Operations):
         if path in self.pending_writes:
             head, tail = os.path.split(path)
             parent = self._path_to_drive(head)
-            node = getattr(parent, "root", parent)
+            node = self._as_node(parent)
             node.data.pop("items", None)
             node._children = None
             try:
@@ -402,10 +409,7 @@ class ICloudDrive(Operations):
         try:
             new_folder_data = response.get("folders", [{}])[0]
             if new_folder_data and "drivewsid" in new_folder_data:
-                # DriveService proxies attribute reads to self.root via __getattr__,
-                # but attribute *writes* do NOT proxy. Access .root directly when
-                # the handle is the root DriveService object.
-                node = getattr(dh, "root", dh)
+                node = self._as_node(dh)
                 if "items" not in node.data:
                     node.data["items"] = []
                 node.data["items"].append(new_folder_data)
