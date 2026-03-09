@@ -50,61 +50,102 @@ def make_driver():
 
 class TestReaddirCachingBehavior(unittest.TestCase):
 
-    def test_readdir_calls_api_every_time(self):
-        """readdir should (currently) call the iCloud API on every invocation."""
+    def test_readdir_uses_cache_on_second_call(self):
+        """After caching, second readdir should not call dir() again within TTL."""
         driver, mock_api = make_driver()
         mock_node = make_mock_drive_node()
-        mock_api.drive.__getitem__ = MagicMock(return_value=mock_node)
-
-        # Patch _path_to_drive to return our mock node
         driver._path_to_drive = MagicMock(return_value=mock_node)
 
-        # Call readdir twice
         list(driver.readdir("/testdir", fh=0))
         list(driver.readdir("/testdir", fh=0))
 
-        # Currently: dir() is called on the node each time
-        # After caching: second call should NOT call dir() again within TTL
-        dir_call_count = mock_node.dir.call_count
-        print(f"\n  readdir: dir() called {dir_call_count} times for 2 readdir calls")
-        # Document current behavior (expected to be 2 = no caching)
-        self.assertEqual(dir_call_count, 2,
-            "EXPECTED FAILURE: readdir currently has no cache. "
-            "This test documents the baseline — fix by adding dir_cache.")
+        self.assertEqual(mock_node.dir.call_count, 1,
+            "dir() should be called once; second readdir should hit dir_cache")
+
+    def test_readdir_calls_api_after_invalidation(self):
+        """After cache invalidation, readdir should call dir() again."""
+        driver, mock_api = make_driver()
+        mock_node = make_mock_drive_node()
+        driver._path_to_drive = MagicMock(return_value=mock_node)
+
+        list(driver.readdir("/testdir", fh=0))
+        driver._invalidate("/testdir")
+        list(driver.readdir("/testdir", fh=0))
+
+        self.assertEqual(mock_node.dir.call_count, 2,
+            "dir() should be called twice after cache invalidation")
 
 
 class TestGetAttrCachingBehavior(unittest.TestCase):
 
-    def test_getattr_traverses_path_every_time(self):
-        """getattr should (currently) traverse the pyicloud tree on every call."""
+    def test_getattr_uses_cache_on_second_call(self):
+        """After caching, second getattr should not traverse tree."""
         driver, mock_api = make_driver()
         mock_node = make_mock_drive_node()
         driver._path_to_drive = MagicMock(return_value=mock_node)
 
-        # Call getattr twice for same path
         driver.getattr("/testdir", fh=None)
         driver.getattr("/testdir", fh=None)
 
-        traversal_count = driver._path_to_drive.call_count
-        print(f"\n  getattr: _path_to_drive called {traversal_count} times for 2 getattr calls")
-        self.assertEqual(traversal_count, 2,
-            "EXPECTED FAILURE: getattr currently has no cache. "
-            "This test documents the baseline — fix by adding stat_cache.")
+        self.assertEqual(driver._path_to_drive.call_count, 1,
+            "_path_to_drive should be called once; second getattr should hit stat_cache")
+
+    def test_getattr_calls_api_after_invalidation(self):
+        """After cache invalidation, getattr should traverse tree again."""
+        driver, mock_api = make_driver()
+        mock_node = make_mock_drive_node()
+        driver._path_to_drive = MagicMock(return_value=mock_node)
+
+        driver.getattr("/testdir", fh=None)
+        driver._invalidate("/testdir")
+        driver.getattr("/testdir", fh=None)
+
+        self.assertEqual(driver._path_to_drive.call_count, 2,
+            "_path_to_drive should be called twice after cache invalidation")
 
 
 class TestCacheInvalidationOnWrite(unittest.TestCase):
 
     def test_create_invalidates_parent_dir(self):
-        """After create(), readdir on the parent should reflect the new file."""
+        """After create(), readdir on the parent should not use cached listing."""
         driver, mock_api = make_driver()
         parent_node = make_mock_drive_node("parent", "folder")
-        driver._path_to_drive = MagicMock(return_value=parent_node)
+        child_node = make_mock_drive_node("newfile.txt", "file")
 
-        # After create, the parent dir listing should be fresh
-        # This test will pass only after write-through invalidation is implemented
-        print("\n  create invalidation: no write-through cache invalidation exists yet")
-        # Placeholder: this test will be expanded when caching is added
-        self.assertTrue(True, "Placeholder for write-through invalidation test")
+        # Prime the dir cache for the parent
+        driver._path_to_drive = MagicMock(return_value=parent_node)
+        list(driver.readdir("/parent", fh=0))
+        self.assertEqual(parent_node.dir.call_count, 1, "dir() should be called once to prime cache")
+
+        # Simulate create() — it calls _invalidate internally
+        driver._invalidate("/parent/newfile.txt")
+
+        # Now readdir should bypass the cache and call dir() again
+        list(driver.readdir("/parent", fh=0))
+        self.assertEqual(parent_node.dir.call_count, 2,
+            "dir() should be called again after create invalidates parent cache")
+
+    def test_sighup_clears_all_caches(self):
+        """SIGHUP handler should clear dir, stat, and neg caches."""
+        driver, mock_api = make_driver()
+        mock_node = make_mock_drive_node()
+        driver._path_to_drive = MagicMock(return_value=mock_node)
+
+        # Prime all three caches
+        list(driver.readdir("/testdir", fh=0))
+        driver.getattr("/testdir", fh=None)
+        driver.neg_cache["/missing"] = True
+
+        self.assertEqual(len(driver.dir_cache), 1)
+        self.assertEqual(len(driver.stat_cache), 1)
+        self.assertEqual(len(driver.neg_cache), 1)
+
+        # Fire the SIGHUP handler directly
+        driver._on_sighup(None, None)
+
+        self.assertEqual(len(driver.dir_cache), 0, "dir_cache should be empty after SIGHUP")
+        self.assertEqual(len(driver.stat_cache), 0, "stat_cache should be empty after SIGHUP")
+        self.assertEqual(len(driver.neg_cache), 0, "neg_cache should be empty after SIGHUP")
 
 
 if __name__ == "__main__":

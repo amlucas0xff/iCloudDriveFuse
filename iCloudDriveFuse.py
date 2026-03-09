@@ -17,6 +17,7 @@ this program. If not, see <http://www.gnu.org/licenses/>.
 
 from __future__ import with_statement
 
+import argparse
 import copy
 import io
 import logging
@@ -24,6 +25,7 @@ import netrc
 import os
 import os.path
 import shlex
+import signal
 import stat
 import sys
 import errno
@@ -41,15 +43,35 @@ from pyicloud import PyiCloudService
 # Our readdir() already does this. The remaining gap is getattr() caching.
 
 class ICloudDrive(Operations):
-    def __init__(self):
+    def __init__(self, dir_cache_ttl=60, stat_cache_ttl=60, neg_cache_ttl=5):
         self.username, _, self.password = netrc.netrc().authenticators("icloud")
         cookie_dir = os.path.expanduser("~/.config/pyicloud")
         self._api = PyiCloudService(self.username, self.password, cookie_directory=cookie_dir)
         self.drive = self._api.drive
         self.root = "/"
-        self.cache10m = TTLCache(maxsize=10, ttl=600)
+        self.statvfs_cache = TTLCache(maxsize=10, ttl=600)
+        self.dir_cache  = TTLCache(maxsize=256, ttl=dir_cache_ttl)
+        self.stat_cache = TTLCache(maxsize=1024, ttl=stat_cache_ttl)
+        self.neg_cache  = TTLCache(maxsize=256, ttl=neg_cache_ttl)
         self.uid = os.getuid()
         self.gid = os.getgid()
+        self._setup_sighup()
+
+    def _setup_sighup(self):
+        signal.signal(signal.SIGHUP, self._on_sighup)
+
+    def _on_sighup(self, signum, frame):
+        self.dir_cache.clear()
+        self.stat_cache.clear()
+        self.neg_cache.clear()
+        logging.info("Cache flushed via SIGHUP")
+
+    def _invalidate(self, path):
+        """Remove path and its parent from all caches."""
+        parent = os.path.dirname(path)
+        for cache in (self.dir_cache, self.stat_cache, self.neg_cache):
+            cache.pop(path, None)
+            cache.pop(parent, None)
 
     def _split_path(self, path):
         """Split a path into all it's elements"""
@@ -85,30 +107,39 @@ class ICloudDrive(Operations):
             raise FuseOSError(errno.ENOENT)
 
     def getattr(self, path, fh=None):
-        dh = self._path_to_drive(path)
-        st = {
-            "st_uid": self.uid,
-            "st_gid": self.gid,
-            "st_atime": dh.date_last_open.timestamp() if dh.date_last_open else 0,
-            "st_ctime": dh.date_changed.timestamp() if dh.date_changed else 0,
-            "st_mtime": dh.date_modified.timestamp() if dh.date_modified else 0,
-            "st_nlink": dh.data.get("directChildrenCount", 0) + 2
-            if dh.type == "folder"
-            else 1,
-            "st_size": dh.size if dh.size else 0,
-        }
-        if dh.type == "folder":
-            st.update({"st_mode": stat.S_IFDIR | 0o755})
-        elif dh.type == "file":
-            st.update({"st_mode": stat.S_IFREG | 0o644})
-        return st
+        if path in self.stat_cache:
+            return self.stat_cache[path]
+        if path in self.neg_cache:
+            raise FuseOSError(errno.ENOENT)
+        try:
+            dh = self._path_to_drive(path)
+            st = {
+                "st_uid": self.uid,
+                "st_gid": self.gid,
+                "st_atime": dh.date_last_open.timestamp() if dh.date_last_open else 0,
+                "st_ctime": dh.date_changed.timestamp() if dh.date_changed else 0,
+                "st_mtime": dh.date_modified.timestamp() if dh.date_modified else 0,
+                "st_nlink": dh.data.get("directChildrenCount", 0) + 2
+                if dh.type == "folder"
+                else 1,
+                "st_size": dh.size if dh.size else 0,
+            }
+            if dh.type == "folder":
+                st.update({"st_mode": stat.S_IFDIR | 0o755})
+            elif dh.type == "file":
+                st.update({"st_mode": stat.S_IFREG | 0o644})
+            self.stat_cache[path] = st
+            return st
+        except FuseOSError:
+            self.neg_cache[path] = True
+            raise
 
     def statfs(self, path):
         """Return a simulation of statvfs(), which gives free blocks and inodes to e.g. df.
 
         This operation absolutely needs caching as we'd be hammering the server otherwise."""
         try:
-            return self.cache10m['statvfs']
+            return self.statvfs_cache['statvfs']
         except:
             logging.debug('statvfs cache expired. Fetching fresh...')
 
@@ -123,19 +154,19 @@ class ICloudDrive(Operations):
                 'f_favail': 0,
             }
 
-            self.cache10m['statvfs'] = copy.deepcopy(st)
-            return self.cache10m['statvfs']
+            self.statvfs_cache['statvfs'] = copy.deepcopy(st)
+            return self.statvfs_cache['statvfs']
 
     def readdir(self, path, fh):
-        dh = self._path_to_drive(path)
-
-        dh.data.pop("items", None)
-        dh._children = None
-
-        dirents = [".", ".."]
-        dirents.extend(dh.dir())
-        for r in dirents:
-            yield r
+        if path in self.dir_cache:
+            entries = self.dir_cache[path]
+        else:
+            dh = self._path_to_drive(path)
+            dh.data.pop("items", None)
+            dh._children = None
+            entries = dh.dir()
+            self.dir_cache[path] = entries
+        yield from [".", ".."] + entries
 
     def create(self, path, mode):
         """Creates an empty file"""
@@ -145,6 +176,7 @@ class ICloudDrive(Operations):
             with io.StringIO('') as file_in:
                 file_in.name = tail
                 dh.upload(file_in)
+        self._invalidate(path)
         return 0
 
     def write(self, path, data, offset, fh):
@@ -158,8 +190,8 @@ class ICloudDrive(Operations):
             with io.StringIO(data) as file_in:
                 file_in.name = tail
                 dh.upload(file_in)
+        self._invalidate(path)
         return len(data)
-
 
     def unlink(self, path):
         dh = self._path_to_drive(path)
@@ -167,6 +199,7 @@ class ICloudDrive(Operations):
             dh.delete()
         else:
             raise FuseOSError(errno.EACCESS)
+        self._invalidate(path)
 
     def rmdir(self, path):
         dh = self._path_to_drive(path)
@@ -174,6 +207,7 @@ class ICloudDrive(Operations):
             dh.delete()
         else:
             raise FuseOSError(errno.ENOTDIR)
+        self._invalidate(path)
 
     def read(self, path, size, offset, fh):
         logging.debug("read called for %s with size %i and offset %i" % (path, size, offset))
@@ -190,21 +224,43 @@ class ICloudDrive(Operations):
             dh.mkdir(tail)
         else:
             raise FuseOSError(errno.ENOTDIR)
+        self._invalidate(path)
 
     def rename(self, old, new):
         logging.debug("rename alled for %s -> %s" % (old, new))
         dh = self._path_to_drive(old)
         dh.rename(os.basename(new))
-
-    def rmdir(self, path):
-        self.files.pop(path)
-        self.files['/']['st_nlink'] -= 1
+        self._invalidate(old)
+        self._invalidate(new)
 
 
-def main(mountpoint):
+def main(mountpoint, dir_cache_ttl=60, stat_cache_ttl=60, neg_cache_ttl=5):
     logging.basicConfig(level=logging.DEBUG)
-    FUSE(ICloudDrive(), mountpoint, nothreads=True, foreground=True)
+    FUSE(
+        ICloudDrive(
+            dir_cache_ttl=dir_cache_ttl,
+            stat_cache_ttl=stat_cache_ttl,
+            neg_cache_ttl=neg_cache_ttl,
+        ),
+        mountpoint,
+        nothreads=True,
+        foreground=True,
+    )
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    parser = argparse.ArgumentParser(description="iCloud Drive FUSE filesystem")
+    parser.add_argument("mountpoint", help="Directory to mount iCloud Drive")
+    parser.add_argument("--dir-cache-ttl", type=int, default=60,
+                        help="TTL in seconds for directory listing cache (default: 60)")
+    parser.add_argument("--stat-cache-ttl", type=int, default=60,
+                        help="TTL in seconds for file stat cache (default: 60)")
+    parser.add_argument("--neg-cache-ttl", type=int, default=5,
+                        help="TTL in seconds for negative (ENOENT) cache (default: 5)")
+    args = parser.parse_args()
+    main(
+        args.mountpoint,
+        dir_cache_ttl=args.dir_cache_ttl,
+        stat_cache_ttl=args.stat_cache_ttl,
+        neg_cache_ttl=args.neg_cache_ttl,
+    )
