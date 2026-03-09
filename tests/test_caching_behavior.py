@@ -7,6 +7,7 @@ These tests use mocks to avoid real iCloud API calls and verify:
 
 Run with: venv/bin/python -m pytest tests/test_caching_behavior.py -v
 """
+import io
 import sys
 import os
 import stat
@@ -160,6 +161,15 @@ class TestCacheInvalidationOnWrite(unittest.TestCase):
         self.assertEqual(len(driver.stat_cache), 0, "stat_cache should be empty after SIGHUP")
         self.assertEqual(len(driver.neg_cache), 0, "neg_cache should be empty after SIGHUP")
         self.assertEqual(len(driver.pending_writes), 0, "pending_writes should be empty after SIGHUP")
+
+    def test_sighup_clears_read_buffers(self):
+        """SIGHUP must clear all in-flight read buffers."""
+        driver, _ = make_driver()
+        buf = io.BytesIO(b"stale content")
+        driver._read_buffers[42] = buf
+        driver._on_sighup(None, None)
+        self.assertEqual(len(driver._read_buffers), 0,
+            "_read_buffers must be empty after SIGHUP")
 
 
 class TestReaddirStatWarming(unittest.TestCase):

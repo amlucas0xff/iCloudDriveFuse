@@ -71,6 +71,10 @@ class ICloudDrive(Operations):
         self.stat_cache.clear()
         self.neg_cache.clear()
         self.pending_writes.clear()
+        for buf in self._read_buffers.values():
+            if buf is not None:
+                buf.close()
+        self._read_buffers.clear()
         logging.info("Cache flushed via SIGHUP")
 
     def _invalidate(self, path):
