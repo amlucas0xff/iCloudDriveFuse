@@ -156,6 +156,27 @@ class TestFileRead(unittest.TestCase):
         self.assertEqual(st.st_size, len(data),
                          "stat st_size must equal actual byte count from read()")
 
+    def test_repeated_reads_are_consistent(self):
+        """Read the same byte range twice from one open file; both must match."""
+        with open(KNOWN_FILE, "rb") as f:
+            first = f.read(512)
+            f.seek(0)
+            second = f.read(512)
+        self.assertEqual(first, second,
+            "Repeated reads of same range from same open file must be identical")
+
+    def test_read_at_end_of_file_returns_partial(self):
+        """Read past end of file must return only remaining bytes, not raise."""
+        with open(KNOWN_FILE, "rb") as f:
+            f.seek(0, 2)  # seek to end
+            file_size = f.tell()
+            f.seek(file_size - 10)
+            data = f.read(100)  # request more than available
+        self.assertLessEqual(len(data), 10,
+            "Read past end must return <= remaining bytes")
+        self.assertGreater(len(data), 0,
+            "Read near end must return some bytes")
+
 
 @unittest.skipUnless(mount_available(), f"FUSE mount not available at {MOUNT}")
 class TestWriteCreateDelete(unittest.TestCase):
