@@ -114,7 +114,7 @@ class ICloudDrive(Operations):
 
     def _path_to_drive(self, path):
         """Get a drive API handle for a path"""
-        drive_handle = self._api.drive
+        drive_handle = self.drive
 
         # Handle '/' and just return the base drive_handle
         if path == "/":
