@@ -9,6 +9,7 @@ Run with: venv/bin/python -m pytest tests/test_caching_behavior.py -v
 """
 import sys
 import os
+import stat
 import unittest
 from unittest.mock import MagicMock, patch, PropertyMock, call
 
@@ -146,6 +147,34 @@ class TestCacheInvalidationOnWrite(unittest.TestCase):
         self.assertEqual(len(driver.dir_cache), 0, "dir_cache should be empty after SIGHUP")
         self.assertEqual(len(driver.stat_cache), 0, "stat_cache should be empty after SIGHUP")
         self.assertEqual(len(driver.neg_cache), 0, "neg_cache should be empty after SIGHUP")
+
+
+class TestNodeToStat(unittest.TestCase):
+
+    def test_folder_node_returns_dir_mode(self):
+        driver, mock_api = make_driver()
+        node = make_mock_drive_node("mydir", "folder", size=0)
+        st = driver._node_to_stat(node)
+        self.assertEqual(st["st_mode"], stat.S_IFDIR | 0o755)
+        self.assertEqual(st["st_uid"], driver.uid)
+        self.assertEqual(st["st_gid"], driver.gid)
+        self.assertEqual(st["st_size"], 0)
+
+    def test_file_node_returns_reg_mode(self):
+        driver, mock_api = make_driver()
+        node = make_mock_drive_node("readme.txt", "file", size=1234)
+        st = driver._node_to_stat(node)
+        self.assertEqual(st["st_mode"], stat.S_IFREG | 0o644)
+        self.assertEqual(st["st_size"], 1234)
+
+    def test_timestamps_default_to_zero_when_none(self):
+        driver, mock_api = make_driver()
+        node = make_mock_drive_node("f", "file")
+        # make_mock_drive_node already sets all dates to None
+        st = driver._node_to_stat(node)
+        self.assertEqual(st["st_atime"], 0)
+        self.assertEqual(st["st_ctime"], 0)
+        self.assertEqual(st["st_mtime"], 0)
 
 
 if __name__ == "__main__":

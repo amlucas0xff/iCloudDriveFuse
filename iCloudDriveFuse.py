@@ -73,6 +73,25 @@ class ICloudDrive(Operations):
             cache.pop(path, None)
             cache.pop(parent, None)
 
+    def _node_to_stat(self, dh):
+        """Build a stat dict from a DriveNode object."""
+        st = {
+            "st_uid": self.uid,
+            "st_gid": self.gid,
+            "st_atime": dh.date_last_open.timestamp() if dh.date_last_open else 0,
+            "st_ctime": dh.date_changed.timestamp() if dh.date_changed else 0,
+            "st_mtime": dh.date_modified.timestamp() if dh.date_modified else 0,
+            "st_nlink": dh.data.get("directChildrenCount", 0) + 2
+            if dh.type == "folder"
+            else 1,
+            "st_size": dh.size if dh.size else 0,
+        }
+        if dh.type == "folder":
+            st.update({"st_mode": stat.S_IFDIR | 0o755})
+        elif dh.type == "file":
+            st.update({"st_mode": stat.S_IFREG | 0o644})
+        return st
+
     def _split_path(self, path):
         """Split a path into all it's elements"""
         parts = []
@@ -113,21 +132,7 @@ class ICloudDrive(Operations):
             raise FuseOSError(errno.ENOENT)
         try:
             dh = self._path_to_drive(path)
-            st = {
-                "st_uid": self.uid,
-                "st_gid": self.gid,
-                "st_atime": dh.date_last_open.timestamp() if dh.date_last_open else 0,
-                "st_ctime": dh.date_changed.timestamp() if dh.date_changed else 0,
-                "st_mtime": dh.date_modified.timestamp() if dh.date_modified else 0,
-                "st_nlink": dh.data.get("directChildrenCount", 0) + 2
-                if dh.type == "folder"
-                else 1,
-                "st_size": dh.size if dh.size else 0,
-            }
-            if dh.type == "folder":
-                st.update({"st_mode": stat.S_IFDIR | 0o755})
-            elif dh.type == "file":
-                st.update({"st_mode": stat.S_IFREG | 0o644})
+            st = self._node_to_stat(dh)
             self.stat_cache[path] = st
             return st
         except FuseOSError as e:
