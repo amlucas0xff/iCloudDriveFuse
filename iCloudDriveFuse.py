@@ -92,7 +92,8 @@ class ICloudDrive(Operations):
         }
         if dh.type == "folder":
             st.update({"st_mode": stat.S_IFDIR | 0o755})
-        elif dh.type == "file":
+        else:
+            # Covers "file" and unknown types (iOS app packages, etc.)
             st.update({"st_mode": stat.S_IFREG | 0o644})
         return st
 
@@ -236,7 +237,7 @@ class ICloudDrive(Operations):
         dh = self._path_to_drive(path)
         headers = {"Range": "bytes=%i-%i" % (offset, offset + size - 1)}
         with dh.open(headers=headers, stream=True) as response:
-            return response.raw.read()
+            return response.raw.read(size)
 
     def mkdir(self, path, mode):
         logging.debug("mkdir called for %s" % (path))
