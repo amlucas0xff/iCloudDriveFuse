@@ -261,6 +261,8 @@ def main(mountpoint, dir_cache_ttl=60, stat_cache_ttl=60, neg_cache_ttl=5):
         mountpoint,
         nothreads=True,
         foreground=True,
+        entry_timeout=stat_cache_ttl,
+        attr_timeout=stat_cache_ttl,
     )
 
 
