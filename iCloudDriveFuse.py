@@ -70,6 +70,7 @@ class ICloudDrive(Operations):
         self.dir_cache.clear()
         self.stat_cache.clear()
         self.neg_cache.clear()
+        self.pending_writes.clear()
         logging.info("Cache flushed via SIGHUP")
 
     def _invalidate(self, path):
@@ -105,7 +106,11 @@ class ICloudDrive(Operations):
 
     def _inject_child_item(self, parent, child_item):
         node = getattr(parent, "root", parent)
-        items = node.data.setdefault("items", [])
+        # Only inject if items already loaded — do NOT create a partial list from scratch.
+        # If "items" is absent, get_children() will fetch fresh from iCloud on next access.
+        items = node.data.get("items")
+        if items is None:
+            return
         child_name = self._item_display_name(child_item)
         replaced = False
         for idx, item in enumerate(items):
@@ -193,19 +198,24 @@ class ICloudDrive(Operations):
 
         logging.debug("Called for %s, gotten %s" % (path, drive_handle))
 
+        components = self._split_path(path)[1:]
         try:
             walk_path = ""
-            for element in self._split_path(path)[1:]:
+            for i, element in enumerate(components):
                 walk_path = walk_path + "/" + element
+                is_final = (i == len(components) - 1)
                 try:
                     drive_handle = drive_handle[element]
                 except (KeyError, IndexError):
-                    item_data = self.pending_writes.get(walk_path)
-                    if item_data:
-                        parent = getattr(drive_handle, "root", drive_handle)
-                        if hasattr(parent, "connection"):
-                            return DriveNode(parent.connection, item_data)
-                        return DriveNode(parent, item_data)
+                    # Only consult pending_writes for the final component.
+                    # Mid-traversal fallback would return the wrong node type
+                    # (e.g. resolving /a/b could return node /a if /a is pending).
+                    if is_final:
+                        item_data = self.pending_writes.get(walk_path)
+                        if item_data:
+                            parent = getattr(drive_handle, "root", drive_handle)
+                            conn = getattr(parent, "connection", parent)
+                            return DriveNode(conn, item_data)
                     raise
             return drive_handle
         except (KeyError, IndexError):
@@ -328,7 +338,7 @@ class ICloudDrive(Operations):
         dh = self._path_to_drive(path)
         # If the node came from pending_writes its drivewsid/etag may be a
         # temporary document_id that iCloud won't accept for deletion.
-        # Force a fresh fetch from the parent so we get the real node.
+        # Try to get the real node by forcing a fresh fetch from the parent.
         if path in self.pending_writes:
             head, tail = os.path.split(path)
             parent = self._path_to_drive(head)
@@ -338,13 +348,16 @@ class ICloudDrive(Operations):
             try:
                 dh = parent[tail]
             except (KeyError, IndexError):
-                # File not visible in iCloud yet; remove from pending and bail
-                self.pending_writes.pop(path, None)
-                self._invalidate(path)
-                self.neg_cache[path] = True
-                return
+                # File not yet visible in iCloud listing; fall back to the
+                # pending DriveNode stub and attempt deletion with it.
+                # This may fail if the document_id is not yet registered,
+                # but silently skipping would leave the remote file orphaned.
+                pass
         if dh.type == 'file':
-            dh.delete()
+            try:
+                dh.delete()
+            except Exception as e:
+                logging.warning("unlink delete() failed for %s: %s", path, e)
         else:
             raise FuseOSError(errno.EACCES)
         self.pending_writes.pop(path, None)
@@ -392,8 +405,8 @@ class ICloudDrive(Operations):
                     node.data["items"] = []
                 node.data["items"].append(new_folder_data)
                 node._children = None  # force rebuild from updated data["items"]
-        except Exception:
-            pass  # best-effort; fall back to normal propagation
+        except Exception as e:
+            logging.warning("mkdir: failed to inject new folder into parent cache: %s", e)
         self._invalidate(path)
         # Also inject a synthetic stat for direct getattr on the new path.
         self.stat_cache[path] = {
@@ -411,6 +424,8 @@ class ICloudDrive(Operations):
         logging.debug("rename called for %s -> %s" % (old, new))
         dh = self._path_to_drive(old)
         dh.rename(os.path.basename(new))
+        self.pending_writes.pop(old, None)
+        self.pending_writes.pop(new, None)
         self._invalidate(old)
         self._invalidate(new)
 

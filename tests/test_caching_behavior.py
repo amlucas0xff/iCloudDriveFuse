@@ -137,19 +137,21 @@ class TestCacheInvalidationOnWrite(unittest.TestCase):
             "get_children() should be called again after create invalidates parent cache")
 
     def test_sighup_clears_all_caches(self):
-        """SIGHUP handler should clear dir, stat, and neg caches."""
+        """SIGHUP handler should clear dir, stat, neg, and pending_writes caches."""
         driver, mock_api = make_driver()
         mock_node = make_mock_drive_node()
         driver._path_to_drive = MagicMock(return_value=mock_node)
 
-        # Prime all three caches
+        # Prime all four caches
         list(driver.readdir("/testdir", fh=0))
         driver.getattr("/testdir", fh=None)
         driver.neg_cache["/missing"] = True
+        driver.pending_writes["/testdir/new.txt"] = {"name": "new.txt", "type": "file"}
 
         self.assertEqual(len(driver.dir_cache), 1)
         self.assertEqual(len(driver.stat_cache), 1)
         self.assertEqual(len(driver.neg_cache), 1)
+        self.assertEqual(len(driver.pending_writes), 1)
 
         # Fire the SIGHUP handler directly
         driver._on_sighup(None, None)
@@ -157,6 +159,7 @@ class TestCacheInvalidationOnWrite(unittest.TestCase):
         self.assertEqual(len(driver.dir_cache), 0, "dir_cache should be empty after SIGHUP")
         self.assertEqual(len(driver.stat_cache), 0, "stat_cache should be empty after SIGHUP")
         self.assertEqual(len(driver.neg_cache), 0, "neg_cache should be empty after SIGHUP")
+        self.assertEqual(len(driver.pending_writes), 0, "pending_writes should be empty after SIGHUP")
 
 
 class TestReaddirStatWarming(unittest.TestCase):
