@@ -321,7 +321,12 @@ class ICloudDrive(Operations):
             "st_ctime": 0,
             "st_mtime": 0,
         }
-        return 0
+        # create() is an implicit open() per POSIX — allocate a proper fh.
+        fh = self._next_fh
+        self._next_fh += 1
+        if len(self._read_buffers) < self._read_cache_max:
+            self._read_buffers[fh] = None
+        return fh
 
     def write(self, path, data, offset, fh):
         """Write data to iCloud Drive."""
