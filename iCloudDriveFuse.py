@@ -35,7 +35,8 @@ from pyicloud import PyiCloudService
 class ICloudDrive(Operations):
     def __init__(self):
         self.username, _, self.password = netrc.netrc().authenticators("icloud")
-        self._api = PyiCloudService(self.username, self.password)
+        cookie_dir = os.path.expanduser("~/.config/pyicloud")
+        self._api = PyiCloudService(self.username, self.password, cookie_directory=cookie_dir)
         self.drive = self._api.drive
         self.root = "/"
         self.cache10m = TTLCache(maxsize=10, ttl=600)
@@ -119,6 +120,9 @@ class ICloudDrive(Operations):
 
     def readdir(self, path, fh):
         dh = self._path_to_drive(path)
+
+        dh.data.pop("items", None)
+        dh._children = None
 
         dirents = [".", ".."]
         dirents.extend(dh.dir())
