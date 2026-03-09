@@ -40,7 +40,11 @@ from pyicloud import PyiCloudService
 # Layer 2: dh._children — parsed DriveNode list built from data["items"].
 #          get_children() only rebuilds from data if _children is falsy.
 # To force a fresh API fetch: pop "items" from data AND set _children = None.
-# Our readdir() does this. getattr() and readdir() are both cached via stat_cache/dir_cache.
+# Our readdir() does this, then calls get_children() to obtain full DriveNode
+# objects. Each child's metadata is injected into stat_cache ("stat warming"),
+# so subsequent cd / getattr calls are served from cache without an API round trip.
+# getattr() and readdir() are both cached via stat_cache/dir_cache.
+# SIGHUP flushes all Python-side caches; kernel dentry cache TTL is entry_timeout.
 
 class ICloudDrive(Operations):
     def __init__(self, dir_cache_ttl=60, stat_cache_ttl=60, neg_cache_ttl=5):
