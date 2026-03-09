@@ -11,7 +11,7 @@ import sys
 import os
 import stat
 import unittest
-from unittest.mock import MagicMock, patch, PropertyMock, call
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -260,6 +260,35 @@ class TestPendingWriteTraversal(unittest.TestCase):
 
         self.assertEqual(node.name, "new.txt")
         self.assertEqual(node.type, "file")
+
+
+class TestReadContentCaching(unittest.TestCase):
+
+    def test_open_returns_integer_fh(self):
+        """open() must return an integer file handle."""
+        driver, _ = make_driver()
+        mock_node = make_mock_drive_node("readme.txt", "file", size=100)
+        driver._path_to_drive = MagicMock(return_value=mock_node)
+        fh = driver.open("/readme.txt", os.O_RDONLY)
+        self.assertIsInstance(fh, int)
+
+    def test_open_registers_buffer_slot(self):
+        """open() must create an entry in _read_buffers for the returned fh."""
+        driver, _ = make_driver()
+        mock_node = make_mock_drive_node("readme.txt", "file", size=100)
+        driver._path_to_drive = MagicMock(return_value=mock_node)
+        fh = driver.open("/readme.txt", os.O_RDONLY)
+        self.assertIn(fh, driver._read_buffers)
+        self.assertIsNone(driver._read_buffers[fh])
+
+    def test_release_removes_buffer_slot(self):
+        """release() must remove the fh entry from _read_buffers."""
+        driver, _ = make_driver()
+        mock_node = make_mock_drive_node("readme.txt", "file", size=100)
+        driver._path_to_drive = MagicMock(return_value=mock_node)
+        fh = driver.open("/readme.txt", os.O_RDONLY)
+        driver.release("/readme.txt", fh)
+        self.assertNotIn(fh, driver._read_buffers)
 
 
 if __name__ == "__main__":

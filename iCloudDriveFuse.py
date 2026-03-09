@@ -24,14 +24,12 @@ import logging
 import netrc
 import os
 import os.path
-import shlex
 import signal
 import stat
-import sys
 import errno
 
 from cachetools import TTLCache
-from fuse import FUSE, FuseOSError, Operations, LoggingMixIn
+from fuse import FUSE, FuseOSError, Operations
 from pyicloud import PyiCloudService
 from pyicloud.services.drive import DriveNode
 
@@ -59,6 +57,8 @@ class ICloudDrive(Operations):
         self.stat_cache = TTLCache(maxsize=1024, ttl=stat_cache_ttl)
         self.neg_cache  = TTLCache(maxsize=256, ttl=neg_cache_ttl)
         self.pending_writes = TTLCache(maxsize=1024, ttl=120)
+        self._read_buffers = {}   # fh -> BytesIO | None
+        self._next_fh = 1         # monotonically increasing file handle counter
         self.uid = os.getuid()
         self.gid = os.getgid()
         self._setup_sighup()
@@ -250,7 +250,7 @@ class ICloudDrive(Operations):
         This operation absolutely needs caching as we'd be hammering the server otherwise."""
         try:
             return self.statvfs_cache['statvfs']
-        except:
+        except Exception:
             logging.debug('statvfs cache expired. Fetching fresh...')
 
             bs = 4096
@@ -345,6 +345,24 @@ class ICloudDrive(Operations):
             "st_mtime": 0,
         }
         return len(data)
+
+    def open(self, path, flags):
+        """Allocate a file handle and register a buffer slot.
+
+        Call _path_to_drive() here so ENOENT is raised at open() time,
+        matching POSIX semantics (not deferred to the first read() call).
+        """
+        self._path_to_drive(path)  # raises FuseOSError(ENOENT) if missing
+        fh = self._next_fh
+        self._next_fh += 1
+        self._read_buffers[fh] = None  # None = not yet loaded
+        return fh
+
+    def release(self, path, fh):
+        """Free the in-memory content buffer for this file handle."""
+        buf = self._read_buffers.pop(fh, None)
+        if buf is not None:
+            buf.close()
 
     def unlink(self, path):
         dh = self._path_to_drive(path)
