@@ -46,7 +46,7 @@ from pyicloud.services.drive import DriveNode
 # SIGHUP flushes all Python-side caches; kernel dentry cache TTL is entry_timeout.
 
 class ICloudDrive(Operations):
-    def __init__(self, dir_cache_ttl=60, stat_cache_ttl=60, neg_cache_ttl=5):
+    def __init__(self, dir_cache_ttl=60, stat_cache_ttl=60, neg_cache_ttl=5, read_cache_files=32):
         self.username, _, self.password = netrc.netrc().authenticators("icloud")
         cookie_dir = os.path.expanduser("~/.config/pyicloud")
         self._api = PyiCloudService(self.username, self.password, cookie_directory=cookie_dir)
@@ -59,6 +59,7 @@ class ICloudDrive(Operations):
         self.pending_writes = TTLCache(maxsize=1024, ttl=120)
         self._read_buffers = {}   # fh -> BytesIO | None
         self._next_fh = 1         # monotonically increasing file handle counter
+        self._read_cache_max = read_cache_files  # max concurrently buffered files
         self.uid = os.getuid()
         self.gid = os.getgid()
         self._setup_sighup()
@@ -351,7 +352,7 @@ class ICloudDrive(Operations):
         return len(data)
 
     def open(self, path, flags):
-        """Allocate a file handle and register a buffer slot.
+        """Allocate a file handle. Register buffer slot if under cap.
 
         Call _path_to_drive() here so ENOENT is raised at open() time,
         matching POSIX semantics (not deferred to the first read() call).
@@ -359,7 +360,11 @@ class ICloudDrive(Operations):
         self._path_to_drive(path)  # raises FuseOSError(ENOENT) if missing
         fh = self._next_fh
         self._next_fh += 1
-        self._read_buffers[fh] = None  # None = not yet loaded
+        # Only cache if under the concurrency cap.
+        # Uncached fhs get None as sentinel — read() will use Range fallback.
+        if len(self._read_buffers) < self._read_cache_max:
+            self._read_buffers[fh] = None
+        # else: fh not inserted -> read() will hit the Range-fallback branch
         return fh
 
     def release(self, path, fh):
@@ -479,7 +484,7 @@ class ICloudDrive(Operations):
         self._invalidate(new)
 
 
-def main(mountpoint, dir_cache_ttl=60, stat_cache_ttl=60, neg_cache_ttl=5):
+def main(mountpoint, dir_cache_ttl=60, stat_cache_ttl=60, neg_cache_ttl=5, read_cache_files=32):
     logging.basicConfig(level=logging.DEBUG)
     logging.getLogger("fuse").setLevel(logging.INFO)  # suppress ENOENT traceback spam from kernel probing
     FUSE(
@@ -487,6 +492,7 @@ def main(mountpoint, dir_cache_ttl=60, stat_cache_ttl=60, neg_cache_ttl=5):
             dir_cache_ttl=dir_cache_ttl,
             stat_cache_ttl=stat_cache_ttl,
             neg_cache_ttl=neg_cache_ttl,
+            read_cache_files=read_cache_files,
         ),
         mountpoint,
         nothreads=True,
@@ -505,10 +511,13 @@ if __name__ == "__main__":
                         help="TTL in seconds for file stat cache (default: 60)")
     parser.add_argument("--neg-cache-ttl", type=int, default=5,
                         help="TTL in seconds for negative (ENOENT) cache (default: 5)")
+    parser.add_argument("--read-cache-files", type=int, default=32,
+                        help="Max concurrently buffered open files (default: 32)")
     args = parser.parse_args()
     main(
         args.mountpoint,
         dir_cache_ttl=args.dir_cache_ttl,
         stat_cache_ttl=args.stat_cache_ttl,
         neg_cache_ttl=args.neg_cache_ttl,
+        read_cache_files=args.read_cache_files,
     )

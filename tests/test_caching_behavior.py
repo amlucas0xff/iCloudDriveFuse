@@ -383,5 +383,38 @@ class TestReadContentCaching(unittest.TestCase):
             "After release+reopen, dh.open() must be called again")
 
 
+    def test_open_beyond_cap_falls_back_to_range_requests(self):
+        """When _read_cache_max is exceeded, extra fhs must still work via fallback."""
+        driver, _ = make_driver()
+        driver._read_cache_max = 2  # force tiny cap
+
+        full_content = b"abcdefghijklmnopqrstuvwxyz"
+
+        def make_node():
+            node = make_mock_drive_node("f.txt", "file", size=26)
+            mock_response = MagicMock()
+            mock_response.__enter__ = MagicMock(return_value=mock_response)
+            mock_response.__exit__ = MagicMock(return_value=False)
+            mock_response.raw.read.side_effect = lambda *args: full_content[:args[0]] if args else full_content
+            node.open.return_value = mock_response
+            return node
+
+        nodes = [make_node() for _ in range(3)]
+        fhs = []
+        for i, node in enumerate(nodes):
+            driver._path_to_drive = MagicMock(return_value=node)
+            fh = driver.open(f"/f{i}.txt", os.O_RDONLY)
+            fhs.append((fh, node, f"/f{i}.txt"))
+
+        # All three opens must succeed
+        self.assertEqual(len(fhs), 3)
+
+        # Reading from any of them must return valid data
+        for fh, node, path in fhs:
+            driver._path_to_drive = MagicMock(return_value=node)
+            data = driver.read(path, 4, 0, fh)
+            self.assertEqual(len(data), 4)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
