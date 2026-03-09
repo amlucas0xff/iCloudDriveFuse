@@ -290,6 +290,88 @@ class TestReadContentCaching(unittest.TestCase):
         driver.release("/readme.txt", fh)
         self.assertNotIn(fh, driver._read_buffers)
 
+    def test_read_fetches_full_content_on_first_call(self):
+        """First read() must call dh.open() to download the file content."""
+        driver, _ = make_driver()
+        mock_node = make_mock_drive_node("readme.txt", "file", size=26)
+        full_content = b"abcdefghijklmnopqrstuvwxyz"
+        mock_response = MagicMock()
+        mock_response.__enter__ = MagicMock(return_value=mock_response)
+        mock_response.__exit__ = MagicMock(return_value=False)
+        mock_response.raw.read.return_value = full_content
+        mock_node.open.return_value = mock_response
+        driver._path_to_drive = MagicMock(return_value=mock_node)
+
+        fh = driver.open("/readme.txt", os.O_RDONLY)
+        result = driver.read("/readme.txt", 4, 0, fh)
+
+        mock_node.open.assert_called_once()
+        self.assertEqual(result, b"abcd")
+
+    def test_read_serves_slice_from_buffer_on_second_call(self):
+        """Second read() must NOT call dh.open() again — serve from buffer."""
+        driver, _ = make_driver()
+        mock_node = make_mock_drive_node("readme.txt", "file", size=26)
+        full_content = b"abcdefghijklmnopqrstuvwxyz"
+        mock_response = MagicMock()
+        mock_response.__enter__ = MagicMock(return_value=mock_response)
+        mock_response.__exit__ = MagicMock(return_value=False)
+        mock_response.raw.read.return_value = full_content
+        mock_node.open.return_value = mock_response
+        driver._path_to_drive = MagicMock(return_value=mock_node)
+
+        fh = driver.open("/readme.txt", os.O_RDONLY)
+        driver.read("/readme.txt", 4, 0, fh)   # first call — fetches
+        result = driver.read("/readme.txt", 4, 4, fh)  # second call — cache hit
+
+        self.assertEqual(mock_node.open.call_count, 1,
+            "dh.open() must be called only once; second read must use buffer")
+        self.assertEqual(result, b"efgh")
+
+    def test_read_uses_range_header_when_fh_not_registered(self):
+        """read() with an unregistered fh must use the Range-header fallback path."""
+        driver, _ = make_driver()
+        mock_node = make_mock_drive_node("readme.txt", "file", size=26)
+        full_content = b"abcdefghijklmnopqrstuvwxyz"
+        mock_response = MagicMock()
+        mock_response.__enter__ = MagicMock(return_value=mock_response)
+        mock_response.__exit__ = MagicMock(return_value=False)
+        mock_response.raw.read.return_value = full_content[0:4]
+        mock_node.open.return_value = mock_response
+        driver._path_to_drive = MagicMock(return_value=mock_node)
+
+        # Call read() with fh=9999 which was never registered via open()
+        result = driver.read("/readme.txt", 4, 0, 9999)
+
+        # Must have called dh.open() with a Range header (kwargs or args)
+        call_kwargs = mock_node.open.call_args
+        self.assertIsNotNone(call_kwargs, "dh.open() must be called for fallback path")
+        passed_headers = call_kwargs[1].get("headers") or (call_kwargs[0][0] if call_kwargs[0] else None)
+        self.assertIsNotNone(passed_headers, "Range headers must be passed in fallback path")
+        self.assertEqual(result, full_content[0:4])
+
+    def test_read_after_release_raises_or_refetches(self):
+        """After release(), the buffer is gone. A new open() is required."""
+        driver, _ = make_driver()
+        mock_node = make_mock_drive_node("readme.txt", "file", size=26)
+        full_content = b"abcdefghijklmnopqrstuvwxyz"
+        mock_response = MagicMock()
+        mock_response.__enter__ = MagicMock(return_value=mock_response)
+        mock_response.__exit__ = MagicMock(return_value=False)
+        mock_response.raw.read.return_value = full_content
+        mock_node.open.return_value = mock_response
+        driver._path_to_drive = MagicMock(return_value=mock_node)
+
+        fh = driver.open("/readme.txt", os.O_RDONLY)
+        driver.read("/readme.txt", 4, 0, fh)
+        driver.release("/readme.txt", fh)
+
+        # After release the fh is gone; a new open+read cycle must re-fetch
+        fh2 = driver.open("/readme.txt", os.O_RDONLY)
+        driver.read("/readme.txt", 4, 0, fh2)
+        self.assertEqual(mock_node.open.call_count, 2,
+            "After release+reopen, dh.open() must be called again")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

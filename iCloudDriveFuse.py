@@ -407,7 +407,25 @@ class ICloudDrive(Operations):
         self.neg_cache[path] = True
 
     def read(self, path, size, offset, fh):
-        logging.debug("read called for %s with size %i and offset %i" % (path, size, offset))
+        logging.debug("read called for %s size=%i offset=%i fh=%i", path, size, offset, fh)
+
+        # If fh is in _read_buffers, use the per-handle content cache.
+        # fh=None or missing means called outside open() context (e.g. getxattr probes);
+        # fall back to direct Range request for those cases.
+        if fh in self._read_buffers:
+            buf = self._read_buffers[fh]
+            if buf is None:
+                # First read for this handle: download the entire file.
+                dh = self._path_to_drive(path)
+                with dh.open(stream=True) as response:
+                    content = response.raw.read()
+                buf = io.BytesIO(content)
+                self._read_buffers[fh] = buf
+            buf.seek(offset)
+            return buf.read(size)
+
+        # Fallback path: no open() was called (or fh not tracked).
+        # Use Range header as before so we never break the kernel's contract.
         dh = self._path_to_drive(path)
         headers = {"Range": "bytes=%i-%i" % (offset, offset + size - 1)}
         with dh.open(headers=headers, stream=True) as response:
