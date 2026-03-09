@@ -265,8 +265,13 @@ class ICloudDrive(Operations):
             return
 
         dh = self._path_to_drive(path)
-        dh.data.pop("items", None)
-        dh._children = None
+        # DriveService proxies attribute reads to self.root via __getattr__,
+        # but attribute writes do NOT proxy. Access .root directly so that
+        # pop("items") and _children reset hit the actual DriveNode, not the
+        # service wrapper (which happens when path == "/").
+        node = getattr(dh, "root", dh)
+        node.data.pop("items", None)
+        node._children = None
         children = dh.get_children()
 
         names = []
