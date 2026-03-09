@@ -32,6 +32,14 @@ from cachetools import TTLCache
 from fuse import FUSE, FuseOSError, Operations, LoggingMixIn
 from pyicloud import PyiCloudService
 
+# pyicloud DriveNode caching architecture:
+# Layer 1: dh.data["items"] — raw API response. get_children() only fetches
+#          from iCloud if "items" is absent from self.data.
+# Layer 2: dh._children — parsed DriveNode list built from data["items"].
+#          get_children() only rebuilds from data if _children is falsy.
+# To force a fresh API fetch: pop "items" from data AND set _children = None.
+# Our readdir() already does this. The remaining gap is getattr() caching.
+
 class ICloudDrive(Operations):
     def __init__(self):
         self.username, _, self.password = netrc.netrc().authenticators("icloud")
