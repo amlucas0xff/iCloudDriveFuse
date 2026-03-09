@@ -40,7 +40,7 @@ from pyicloud import PyiCloudService
 # Layer 2: dh._children — parsed DriveNode list built from data["items"].
 #          get_children() only rebuilds from data if _children is falsy.
 # To force a fresh API fetch: pop "items" from data AND set _children = None.
-# Our readdir() already does this. The remaining gap is getattr() caching.
+# Our readdir() does this. getattr() and readdir() are both cached via stat_cache/dir_cache.
 
 class ICloudDrive(Operations):
     def __init__(self, dir_cache_ttl=60, stat_cache_ttl=60, neg_cache_ttl=5):
@@ -130,8 +130,9 @@ class ICloudDrive(Operations):
                 st.update({"st_mode": stat.S_IFREG | 0o644})
             self.stat_cache[path] = st
             return st
-        except FuseOSError:
-            self.neg_cache[path] = True
+        except FuseOSError as e:
+            if e.errno == errno.ENOENT:
+                self.neg_cache[path] = True
             raise
 
     def statfs(self, path):
@@ -173,7 +174,7 @@ class ICloudDrive(Operations):
         head, tail = os.path.split(path)
         dh = self._path_to_drive(head)
         if dh.type == 'folder':
-            with io.StringIO('') as file_in:
+            with io.BytesIO(b'') as file_in:
                 file_in.name = tail
                 dh.upload(file_in)
         self._invalidate(path)
@@ -187,7 +188,7 @@ class ICloudDrive(Operations):
         head, tail = os.path.split(path)
         dh = self._path_to_drive(head)
         if dh.type == 'folder':
-            with io.StringIO(data) as file_in:
+            with io.BytesIO(data) as file_in:
                 file_in.name = tail
                 dh.upload(file_in)
         self._invalidate(path)
@@ -227,7 +228,7 @@ class ICloudDrive(Operations):
         self._invalidate(path)
 
     def rename(self, old, new):
-        logging.debug("rename alled for %s -> %s" % (old, new))
+        logging.debug("rename called for %s -> %s" % (old, new))
         dh = self._path_to_drive(old)
         dh.rename(os.basename(new))
         self._invalidate(old)
