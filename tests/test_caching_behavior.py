@@ -32,6 +32,16 @@ def make_mock_drive_node(name="testdir", node_type="folder", size=0):
     return node
 
 
+def make_mock_drive_node_with_children(name="parent", children_names=None):
+    """Create a parent folder node whose get_children() returns real child nodes."""
+    if children_names is None:
+        children_names = ["file1.txt", "file2.txt"]
+    parent = make_mock_drive_node(name, "folder")
+    children = [make_mock_drive_node(n, "file", size=100) for n in children_names]
+    parent.get_children.return_value = children
+    return parent
+
+
 def make_driver():
     """Create ICloudDrive with all iCloud API calls mocked out."""
     with patch("iCloudDriveFuse.netrc") as mock_netrc, \
@@ -52,29 +62,29 @@ def make_driver():
 class TestReaddirCachingBehavior(unittest.TestCase):
 
     def test_readdir_uses_cache_on_second_call(self):
-        """After caching, second readdir should not call dir() again within TTL."""
+        """After caching, second readdir should not call get_children() again within TTL."""
         driver, mock_api = make_driver()
-        mock_node = make_mock_drive_node()
+        mock_node = make_mock_drive_node_with_children()
         driver._path_to_drive = MagicMock(return_value=mock_node)
 
         list(driver.readdir("/testdir", fh=0))
         list(driver.readdir("/testdir", fh=0))
 
-        self.assertEqual(mock_node.dir.call_count, 1,
-            "dir() should be called once; second readdir should hit dir_cache")
+        self.assertEqual(mock_node.get_children.call_count, 1,
+            "get_children() should be called once; second readdir should hit dir_cache")
 
     def test_readdir_calls_api_after_invalidation(self):
-        """After cache invalidation, readdir should call dir() again."""
+        """After cache invalidation, readdir should call get_children() again."""
         driver, mock_api = make_driver()
-        mock_node = make_mock_drive_node()
+        mock_node = make_mock_drive_node_with_children()
         driver._path_to_drive = MagicMock(return_value=mock_node)
 
         list(driver.readdir("/testdir", fh=0))
         driver._invalidate("/testdir")
         list(driver.readdir("/testdir", fh=0))
 
-        self.assertEqual(mock_node.dir.call_count, 2,
-            "dir() should be called twice after cache invalidation")
+        self.assertEqual(mock_node.get_children.call_count, 2,
+            "get_children() should be called twice after cache invalidation")
 
 
 class TestGetAttrCachingBehavior(unittest.TestCase):
@@ -110,21 +120,21 @@ class TestCacheInvalidationOnWrite(unittest.TestCase):
     def test_create_invalidates_parent_dir(self):
         """After create(), readdir on the parent should not use cached listing."""
         driver, mock_api = make_driver()
-        parent_node = make_mock_drive_node("parent", "folder")
-        child_node = make_mock_drive_node("newfile.txt", "file")
+        parent_node = make_mock_drive_node_with_children("parent")
 
         # Prime the dir cache for the parent
         driver._path_to_drive = MagicMock(return_value=parent_node)
         list(driver.readdir("/parent", fh=0))
-        self.assertEqual(parent_node.dir.call_count, 1, "dir() should be called once to prime cache")
+        self.assertEqual(parent_node.get_children.call_count, 1,
+            "get_children() should be called once to prime cache")
 
         # Simulate create() — it calls _invalidate internally
         driver._invalidate("/parent/newfile.txt")
 
-        # Now readdir should bypass the cache and call dir() again
+        # Now readdir should bypass the cache and call get_children() again
         list(driver.readdir("/parent", fh=0))
-        self.assertEqual(parent_node.dir.call_count, 2,
-            "dir() should be called again after create invalidates parent cache")
+        self.assertEqual(parent_node.get_children.call_count, 2,
+            "get_children() should be called again after create invalidates parent cache")
 
     def test_sighup_clears_all_caches(self):
         """SIGHUP handler should clear dir, stat, and neg caches."""
@@ -147,6 +157,50 @@ class TestCacheInvalidationOnWrite(unittest.TestCase):
         self.assertEqual(len(driver.dir_cache), 0, "dir_cache should be empty after SIGHUP")
         self.assertEqual(len(driver.stat_cache), 0, "stat_cache should be empty after SIGHUP")
         self.assertEqual(len(driver.neg_cache), 0, "neg_cache should be empty after SIGHUP")
+
+
+class TestReaddirStatWarming(unittest.TestCase):
+
+    def test_readdir_warms_stat_cache_for_children(self):
+        """readdir() should pre-populate stat_cache for each child."""
+        driver, mock_api = make_driver()
+        parent = make_mock_drive_node_with_children("testdir")
+        driver._path_to_drive = MagicMock(return_value=parent)
+
+        list(driver.readdir("/testdir", fh=0))
+
+        self.assertIn("/testdir/file1.txt", driver.stat_cache,
+            "stat_cache should contain warmed entry for file1.txt")
+        self.assertIn("/testdir/file2.txt", driver.stat_cache,
+            "stat_cache should contain warmed entry for file2.txt")
+
+    def test_readdir_warming_clears_neg_cache_for_children(self):
+        """If a child was in neg_cache, readdir() should clear it."""
+        driver, mock_api = make_driver()
+        parent = make_mock_drive_node_with_children("testdir")
+        driver._path_to_drive = MagicMock(return_value=parent)
+
+        # Prime neg_cache as if we had previously gotten ENOENT
+        driver.neg_cache["/testdir/file1.txt"] = True
+
+        list(driver.readdir("/testdir", fh=0))
+
+        self.assertNotIn("/testdir/file1.txt", driver.neg_cache,
+            "neg_cache entry should be cleared when child appears in readdir")
+
+    def test_warmed_stat_prevents_path_to_drive_on_getattr(self):
+        """After readdir() warms stat_cache, getattr() for a child must not call _path_to_drive."""
+        driver, mock_api = make_driver()
+        parent = make_mock_drive_node_with_children("testdir")
+        driver._path_to_drive = MagicMock(return_value=parent)
+
+        list(driver.readdir("/testdir", fh=0))
+
+        # Now mock _path_to_drive to track subsequent calls
+        driver._path_to_drive = MagicMock(return_value=parent)
+        driver.getattr("/testdir/file1.txt")
+
+        driver._path_to_drive.assert_not_called()
 
 
 class TestNodeToStat(unittest.TestCase):

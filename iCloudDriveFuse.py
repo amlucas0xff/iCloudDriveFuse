@@ -165,14 +165,24 @@ class ICloudDrive(Operations):
 
     def readdir(self, path, fh):
         if path in self.dir_cache:
-            entries = self.dir_cache[path]
-        else:
-            dh = self._path_to_drive(path)
-            dh.data.pop("items", None)
-            dh._children = None
-            entries = dh.dir()
-            self.dir_cache[path] = entries
-        yield from [".", ".."] + entries
+            yield from [".", ".."] + self.dir_cache[path]
+            return
+
+        dh = self._path_to_drive(path)
+        dh.data.pop("items", None)
+        dh._children = None
+        children = dh.get_children()
+
+        names = []
+        for child in children:
+            names.append(child.name)
+            child_path = path.rstrip("/") + "/" + child.name
+            # Warm stat_cache and clear any stale neg_cache entry
+            self.stat_cache[child_path] = self._node_to_stat(child)
+            self.neg_cache.pop(child_path, None)
+
+        self.dir_cache[path] = names
+        yield from [".", ".."] + names
 
     def create(self, path, mode):
         """Creates an empty file"""
