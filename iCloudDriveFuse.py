@@ -256,6 +256,7 @@ class ICloudDrive(Operations):
 
 def main(mountpoint, dir_cache_ttl=60, stat_cache_ttl=60, neg_cache_ttl=5):
     logging.basicConfig(level=logging.DEBUG)
+    logging.getLogger("fuse").setLevel(logging.INFO)  # suppress ENOENT traceback spam from kernel probing
     FUSE(
         ICloudDrive(
             dir_cache_ttl=dir_cache_ttl,
