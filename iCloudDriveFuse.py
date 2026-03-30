@@ -58,6 +58,7 @@ class ICloudDrive(Operations):
         self.neg_cache  = TTLCache(maxsize=256, ttl=neg_cache_ttl)
         self.pending_writes = TTLCache(maxsize=1024, ttl=120)
         self._read_buffers = {}   # fh -> BytesIO | None
+        self._write_buffers = {}  # fh -> {"path": str, "buf": BytesIO}
         self._next_fh = 1         # monotonically increasing file handle counter
         self._read_cache_max = read_cache_files  # max concurrently buffered files
         self.uid = os.getuid()
@@ -72,6 +73,9 @@ class ICloudDrive(Operations):
         self.stat_cache.clear()
         self.neg_cache.clear()
         self.pending_writes.clear()
+        for wb in self._write_buffers.values():
+            wb["buf"].close()
+        self._write_buffers.clear()
         for buf in self._read_buffers.values():
             if buf is not None:
                 buf.close()
@@ -298,19 +302,16 @@ class ICloudDrive(Operations):
         yield from [".", ".."] + names
 
     def create(self, path, mode):
-        """Creates an empty file"""
+        """Creates a file and opens a write buffer for it.
+
+        The actual iCloud upload is deferred to release() so that
+        multi-chunk writes (e.g. from cp) accumulate in memory first.
+        """
         head, tail = os.path.split(path)
         dh = self._path_to_drive(head)
         if dh.type != 'folder':
             raise FuseOSError(errno.ENOTDIR)
-        with io.BytesIO(b'') as file_in:
-            file_in.name = tail
-            uploaded_item = self._upload_file(dh, file_in)
-        self._inject_child_item(dh, uploaded_item)
-        self.pending_writes[path] = uploaded_item
         self._invalidate(path)
-        # Inject a synthetic stat so getattr on the new path is a cache hit
-        # before iCloud propagates the new file into get_children().
         self.stat_cache[path] = {
             "st_mode": stat.S_IFREG | 0o644,
             "st_nlink": 1,
@@ -321,33 +322,31 @@ class ICloudDrive(Operations):
             "st_ctime": 0,
             "st_mtime": 0,
         }
-        # create() is an implicit open() per POSIX — allocate a proper fh.
         fh = self._next_fh
         self._next_fh += 1
-        if len(self._read_buffers) < self._read_cache_max:
-            self._read_buffers[fh] = None
+        self._write_buffers[fh] = {"path": path, "buf": io.BytesIO()}
         return fh
 
     def write(self, path, data, offset, fh):
-        """Write data to iCloud Drive."""
+        """Buffer write data at the given offset.
+
+        The kernel splits large files into many write() calls with increasing
+        offsets. Data is accumulated in a per-fh BytesIO buffer and uploaded
+        to iCloud as a single file when release() is called.
+        """
         logging.debug("write called for %s with size %i and offset %i" % (path, len(data), offset))
-        if offset != 0:
-            raise FuseOSError(errno.EOPNOTSUPP)
-        head, tail = os.path.split(path)
-        dh = self._path_to_drive(head)
-        if dh.type != 'folder':
-            raise FuseOSError(errno.ENOTDIR)
-        with io.BytesIO(data) as file_in:
-            file_in.name = tail
-            uploaded_item = self._upload_file(dh, file_in)
-        self._inject_child_item(dh, uploaded_item)
-        self.pending_writes[path] = uploaded_item
-        self._invalidate(path)
-        # Update stat_cache with the actual written size so reads see correct st_size.
+        wb = self._write_buffers.get(fh)
+        if wb is None:
+            raise FuseOSError(errno.EBADF)
+        buf = wb["buf"]
+        buf.seek(offset)
+        buf.write(data)
+        # Update stat_cache so getattr reflects bytes written so far.
+        total = buf.seek(0, 2)  # seek to end to get total size
         self.stat_cache[path] = {
             "st_mode": stat.S_IFREG | 0o644,
             "st_nlink": 1,
-            "st_size": len(data),
+            "st_size": total,
             "st_uid": self.uid,
             "st_gid": self.gid,
             "st_atime": 0,
@@ -373,10 +372,34 @@ class ICloudDrive(Operations):
         return fh
 
     def release(self, path, fh):
-        """Free the in-memory content buffer for this file handle."""
-        buf = self._read_buffers.pop(fh, None)
-        if buf is not None:
+        """Flush write buffer to iCloud (if any), then free all buffers for this fh."""
+        wb = self._write_buffers.pop(fh, None)
+        if wb is not None:
+            buf = wb["buf"]
+            file_path = wb["path"]
+            head, tail = os.path.split(file_path)
+            dh = self._path_to_drive(head)
+            buf.seek(0)
+            buf.name = tail
+            uploaded_item = self._upload_file(dh, buf)
+            self._inject_child_item(dh, uploaded_item)
+            self.pending_writes[file_path] = uploaded_item
+            self._invalidate(file_path)
+            self.stat_cache[file_path] = {
+                "st_mode": stat.S_IFREG | 0o644,
+                "st_nlink": 1,
+                "st_size": buf.seek(0, 2),
+                "st_uid": self.uid,
+                "st_gid": self.gid,
+                "st_atime": 0,
+                "st_ctime": 0,
+                "st_mtime": 0,
+            }
             buf.close()
+        # Free read buffer if present.
+        read_buf = self._read_buffers.pop(fh, None)
+        if read_buf is not None:
+            read_buf.close()
 
     def unlink(self, path):
         dh = self._path_to_drive(path)
